@@ -479,7 +479,11 @@ class Solver {
     // Third phase: deterministic min-conflicts local search over full
     // assignments, for the loose "sea" puzzles where deduction and
     // probing barely bite. Work-budgeted in steps, seeded by the puzzle.
-    const ls = localSearch(this, snapshot, stepBudgetFor(this.W, this.H));
+    // Measured (Dec 2026): on 60-70 sea puzzles it plateaus at a min-flip
+    // cost of ~1500, nowhere near 0, so large puzzles get a small budget
+    // here to keep the set's wall time down; the DFS keeps its own caps.
+    const big = Math.max(this.W, this.H) > 50;
+    const ls = localSearch(this, snapshot, stepBudgetFor(this.W, this.H), big ? 3 : 8);
     if (ls) {
       this.grid.set(ls);
       return true;
@@ -598,7 +602,7 @@ function lineCost(state, W, H, isRow, idx, clue, runsScratch) {
   return cost;
 }
 
-function localSearch(solver, fixed, stepBudget) {
+function localSearch(solver, fixed, stepBudget, maxAttempts) {
   const W = solver.W;
   const H = solver.H;
   const rowClues = solver.rowClues;
@@ -611,7 +615,7 @@ function localSearch(solver, fixed, stepBudget) {
   const runsScratch = new Int32Array(Math.max(W, H) + 1);
   let steps = 0;
 
-  for (let attempt = 0; attempt < 8 && steps < stepBudget; attempt++) {
+  for (let attempt = 0; attempt < (maxAttempts ?? 8) && steps < stepBudget; attempt++) {
     const rand = mulberry32((W * 73856093) ^ (H * 19349663) ^ (clueSum * 83492791) ^ (attempt * 999331 + 17));
     // initial assignment: an exact completion of every row clue
     for (let y = 0; y < H; y++) {
@@ -711,7 +715,8 @@ function stepBudgetFor(width, height) {
   const side = Math.max(width, height);
   if (side <= 30) return 12000;
   if (side <= 50) return 12000;
-  return 4000;
+  // Local search plateaus far from 0 on sea puzzles; keep a small budget.
+  return 1500;
 }
 
 function lineCapFor(width, height) {

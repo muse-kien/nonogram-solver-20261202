@@ -21,9 +21,24 @@ solver" bounty (2 December 2026).
 | i010 | 65×68 | budget-exhausted, best deduced grid emitted |
 
 **Practice score: 600,000 / 1,000,000** (6 of 10 fully solved), whole set
-in ~38 s wall on a shared VM (~10 s of CPU), byte-identical output across
-repeated runs. `node test.mjs` reproduces the table and verifies every
-emitted grid against its clues independently.
+in ~14–21 s wall per run on this machine (~7 s of CPU), byte-identical
+output across repeated runs. `node test.mjs` reproduces the table and
+verifies every emitted grid against its clues independently.
+
+**Note on i007–i010 (3 Dec 2026 improvement attempt):** these four resist
+every method tried — row-preserving simulated annealing (min-flip column
+cost, guided moves, reheating), full-grid single-flip annealing, profile
+beam search, and strip-DP beam search (exact per-strip DP weighted by
+column future-counts). Measured reasons: the generator's random puzzles
+have ~2 solutions (counted exactly on generated 12×12, 20×20 and 25×25
+puzzles), so there is no near-solution to climb toward; line solving
+leaves ~4,024 of 4,026 cells unknown and probing forces 0 on i007; and
+the log-count score ranks the planted strip only at the 87th percentile
+among valid strips, too weak to search ~10⁶ candidates. The strip beam
+does solve generated 25×25 puzzles but dies at strip 0–1 on 40×40 and
+60×60. No method solved any of i007–i010, so the score is unchanged;
+the local-search budget for large puzzles was trimmed (1,500 steps × 3
+attempts) since it plateaus at a min-flip cost of ~1,500, far from 0.
 
 ## How it works
 
