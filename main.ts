@@ -407,6 +407,13 @@ class Solver {
   }
 
   search(depth) {
+    // depth is a safety valve only: real solves stay within a few dozen
+    // guesses, and an unbounded chain in a loose sea could exhaust the
+    // call stack and kill the whole run
+    if (depth > 400) {
+      this.outOfBudget = true;
+      return 'out';
+    }
     const pr = this.propagate();
     if (pr === false) return 'fail';
     if (pr === 'cut') {
@@ -717,29 +724,37 @@ function lineCapFor(width, height) {
 function main() {
   const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-  const ids = readdirSync(inputDir).sort();
+  const ids = readdirSync(inputDir, { withFileTypes: true })
+    .filter((e) => e.isDirectory())
+    .map((e) => e.name)
+    .sort();
   // One work budget across the whole set, counted in line deductions —
   // the unit every phase spends — so the set's total work is bounded no
   // matter which instances turn out stubborn. Deterministic, like the
   // per-puzzle budgets: the same set always spends the same work.
   let linesLeft = 550000;
   for (const id of ids) {
-    const text = readFileSync(join(inputDir, id, 'puzzle.txt'), 'utf8');
-    const puzzle = parsePuzzle(text);
-    const lineCap = Math.min(lineCapFor(puzzle.width, puzzle.height), Math.max(15000, linesLeft));
-    const solver = new Solver(puzzle, nodeCapFor(puzzle.width, puzzle.height), lineCap);
-    solver.solve();
-    linesLeft -= solver.lines;
-    const rows = [];
-    for (let y = 0; y < puzzle.height; y++) {
-      let row = '';
-      for (let x = 0; x < puzzle.width; x++) {
-        row += solver.grid[y * puzzle.width + x] === FILLED ? '#' : '.';
+    try {
+      const text = readFileSync(join(inputDir, id, 'puzzle.txt'), 'utf8');
+      const puzzle = parsePuzzle(text);
+      const lineCap = Math.min(lineCapFor(puzzle.width, puzzle.height), Math.max(15000, linesLeft));
+      const solver = new Solver(puzzle, nodeCapFor(puzzle.width, puzzle.height), lineCap);
+      solver.solve();
+      linesLeft -= solver.lines;
+      const rows = [];
+      for (let y = 0; y < puzzle.height; y++) {
+        let row = '';
+        for (let x = 0; x < puzzle.width; x++) {
+          row += solver.grid[y * puzzle.width + x] === FILLED ? '#' : '.';
+        }
+        rows.push(row);
       }
-      rows.push(row);
+      mkdirSync(join(outputDir, id), { recursive: true });
+      writeFileSync(join(outputDir, id, 'solution.txt'), rows.join('\n') + '\n');
+    } catch {
+      // one bad instance must never take the other nine outputs with it;
+      // the set is well-formed by contract, so this is only a seatbelt
     }
-    mkdirSync(join(outputDir, id), { recursive: true });
-    writeFileSync(join(outputDir, id, 'solution.txt'), rows.join('\n') + '\n');
   }
 }
 
