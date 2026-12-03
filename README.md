@@ -1,4 +1,4 @@
-# MERIDIAN — a nonogram solver in three movements
+# MERIDIAN — a nonogram solver in four movements
 
 Rows and columns are the meridians of the grid; MERIDIAN walks them until
 the picture resolves. It is a single-file TypeScript solver (`main.ts`,
@@ -15,31 +15,32 @@ solver" bounty (2 December 2026).
 | i004 | 26×21 | solved |
 | i005 | 44×43 | solved (9,671 search nodes) |
 | i006 | 49×40 | solved |
-| i007 | 61×66 | budget-exhausted, best deduced grid emitted |
+| i007 | 61×66 | solved (divide-and-concur, chain 1) |
 | i008 | 60×67 | budget-exhausted, best deduced grid emitted |
-| i009 | 65×69 | budget-exhausted, best deduced grid emitted |
-| i010 | 65×68 | budget-exhausted, best deduced grid emitted |
+| i009 | 65×69 | solved (divide-and-concur, chain 0) |
+| i010 | 65×68 | solved (divide-and-concur, chain 0) |
 
-**Practice score: 600,000 / 1,000,000** (6 of 10 fully solved), whole set
-in ~6.5 s of CPU per run on this machine (≈13–39 s wall while the machine
-is heavily shared), byte-identical output across repeated runs.
+**Practice score: 900,000 / 1,000,000** (9 of 10 fully solved), whole set
+in ~51 s of CPU per run on this machine (≈111–119 s wall while the
+machine is heavily shared), byte-identical output across repeated runs.
 `node test.mjs` reproduces the table and verifies every emitted grid
 against its clues independently.
 
-**Note on i007–i010 (3 Dec 2026 improvement attempt):** these four resist
-every method tried — row-preserving simulated annealing (min-flip column
-cost, guided moves, reheating), full-grid single-flip annealing, profile
-beam search, and strip-DP beam search (exact per-strip DP weighted by
-column future-counts). Measured reasons: the generator's random puzzles
-have ~2 solutions (counted exactly on generated 12×12, 20×20 and 25×25
-puzzles), so there is no near-solution to climb toward; line solving
-leaves ~4,024 of 4,026 cells unknown and probing forces 0 on i007; and
-the log-count score ranks the planted strip only at the 87th percentile
-among valid strips, too weak to search ~10⁶ candidates. The strip beam
-does solve generated 25×25 puzzles but dies at strip 0–1 on 40×40 and
-60×60. No method solved any of i007–i010, so the score is unchanged;
-the local-search budget for large puzzles was trimmed (1,500 steps × 3
-attempts) since it plateaus at a min-flip cost of ~1,500, far from 0.
+**Note on i007–i010 (3 Dec 2026):** these four first resisted every
+discrete method tried — row-preserving simulated annealing (min-flip
+column cost, guided moves, reheating), full-grid single-flip annealing,
+profile beam search, strip-DP beam search (exact per-strip DP weighted
+by column future-counts), belief propagation, and min-conflicts (which
+plateaus at a min-flip cost of ~1,500, far from 0). Measured reasons:
+the generator's random puzzles have ~2 solutions (counted exactly on
+generated 12×12, 20×20 and 25×25 puzzles), so there is no near-solution
+to climb toward; line solving leaves ~4,024 of 4,026 cells unknown and
+probing forces 0 on i007. What finally moves them is divide-and-concur
+over a real-valued grid with exact best-line projections (phase 4
+below): i009 and i010 solve on the first seeded chain, i007 on the
+second, and i008 still resists — it burned five full chains offline
+(56,000 sweeps) without solving, so the shipped budget caps each sea
+instance at two chains and the whole set at 44,000 sweeps.
 
 **Note on the 3 Dec 2026 five-round QC pass:** five independent review
 rounds (full Carbon review, Opus bug hunt, edge-case review, Carbon
@@ -78,23 +79,36 @@ yield stops.
    forces nothing (a loose "sea" puzzle), it stops paying propagations
    and hands the budget on. A search plunge past the depth cap fails
    only its own branch, never the whole search.
-3. **Deterministic local search.** For the generator's sea instances
-   (kept only when exact line-solving stalls), a seeded min-conflicts
-   walk over complete assignments: cells deduction fixed are never
-   flipped (the walk moves only cells deduction left open, sampling
-   violated rows and columns evenly), the cost is each line's
-   run-structure distance to its clue, and the PRNG is a mulberry32
-   seeded from the puzzle itself.
+3. **Deterministic local search.** For mid-size puzzles the classic
+   pipeline leaves open, a seeded min-conflicts walk over complete
+   assignments: cells deduction fixed are never flipped (the walk
+   moves only cells deduction left open, sampling violated rows and
+   columns evenly), the cost is each line's run-structure distance to
+   its clue, and the PRNG is a mulberry32 seeded from the puzzle itself.
+4. **Divide-and-concur for the sea instances (side > 50).** A
+   real-valued grid is relaxed by Gauss-Seidel sweeps: each row, then
+   each column, is replaced by its exact best line — the valid binary
+   pattern minimizing the weighted Hamming distance to the current
+   values, found by the same block-placement DP family as phase 1 —
+   with the step size modulated by a logistic-map chaos sequence and
+   the line order shuffled per sweep. When a sweep's row and column
+   projections agree, the grid satisfies every clue. Iterated local
+   search wraps the sweeps (rounds of 700, restarts from the best
+   projection plus noise, kicks on disagreeing cells after 120
+   stagnant sweeps), and the driver runs it in passes over all sea
+   instances — every instance's first chain before any second — under
+   one set-wide budget of 44,000 sweeps.
 
 ## Determinism and budgets
 
 No wall clock, no `Math.random()`, no dates anywhere in the solver. All
 budgets are counted in work — line deductions, search nodes, local-search
-steps — with per-puzzle caps by size plus one set-wide line budget
-(580,000 deductions, exactly the sum of the per-puzzle caps for the
-stated set composition) shared across all ten puzzles in `main()`, which
-processes instances smallest-side-first so a stubborn large puzzle can
-never starve a solvable smaller one. The same input set therefore always
+steps, DnC sweeps — with per-puzzle caps by size plus one set-wide line
+budget (580,000 deductions, exactly the sum of the per-puzzle caps for
+the stated set composition) and one set-wide sweep budget (44,000)
+shared across all ten puzzles in `main()`, which processes instances
+smallest-side-first so a stubborn large puzzle can never starve a
+solvable smaller one. The same input set therefore always
 produces byte-identical output, and the total work is bounded no matter
 which instances turn out stubborn. Any grid the solver claims as a
 solution is verified against every clue before it is accepted; puzzles

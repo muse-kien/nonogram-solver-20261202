@@ -18,7 +18,12 @@
 //      column (fewest unknowns left, tie-broken by the crossing line),
 //      try first the value that row still needs more of, propagate at
 //      every node, undo by trail.
-//   4. A puzzle that resists its whole node budget still gets a grid in
+//   4. Sea puzzles (side > 50), where deduction and probing barely
+//      bite, go to a divide-and-concur phase instead: exact best-line
+//      projections of a real-valued grid, Gauss-Seidel sweeps with a
+//      chaotically modulated step, and iterated-local-search restarts,
+//      all budgeted in sweeps from one set-wide pool.
+//   5. A puzzle that resists its whole budget still gets a grid in
 //      the stated format (its post-propagation state), never silence.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -472,6 +477,18 @@ class Solver {
     // search fails or runs out of work budget, so the emitted grid is
     // always the honest deduced state and never a pile of wrong guesses
     const snapshot = Int8Array.from(this.grid);
+    const big = Math.max(this.W, this.H) > 50;
+    if (big) {
+      // Sea puzzles: the DFS and min-conflicts phases are skipped on
+      // measurement — probing forces ~0 cells on sea instances and
+      // min-conflicts plateaus at a min-flip cost of ~1500 — and the
+      // divide-and-concur phase runs later, orchestrated by the
+      // driver across all sea instances at once (see main). Until
+      // then the grid holds the honest post-propagation snapshot,
+      // exactly what the skipped phases emitted on failure.
+      this.grid.set(snapshot);
+      return false;
+    }
     if (ip !== 'cut') {
       const r = this.search(0);
       if (r === 'solved' && cluesMatch(this.grid, this.W, this.H, this.rowClues, this.colClues)) {
@@ -480,13 +497,9 @@ class Solver {
       this.grid.set(snapshot);
     }
     // Third phase: deterministic min-conflicts local search over full
-    // assignments, for the loose "sea" puzzles where deduction and
-    // probing barely bite. Work-budgeted in steps, seeded by the puzzle.
-    // Measured (Dec 2026): on 60-70 sea puzzles it plateaus at a min-flip
-    // cost of ~1500, nowhere near 0, so large puzzles get a small budget
-    // here to keep the set's wall time down; the DFS keeps its own caps.
-    const big = Math.max(this.W, this.H) > 50;
-    const ls = localSearch(this, snapshot, stepBudgetFor(this.W, this.H), big ? 3 : 8);
+    // assignments, for the loose puzzles where deduction and probing
+    // barely bite. Work-budgeted in steps, seeded by the puzzle.
+    const ls = localSearch(this, snapshot, stepBudgetFor(this.W, this.H), 8);
     if (ls) {
       this.grid.set(ls);
       return true;
@@ -709,6 +722,188 @@ function localSearch(solver, fixed, stepBudget, maxAttempts) {
   return null;
 }
 
+// ------------------------------------------------- divide and concur
+// For the 60-70 "sea" puzzles: keep a real-valued grid x. One sweep
+// projects every row, then every column, onto its clue's exact best
+// line and relaxes x toward each projection in place (Gauss-Seidel),
+// with the step size chaotically modulated by a logistic map. A sweep
+// whose row and column projections agree has found a grid that is
+// row-valid and column-valid at once — a solution. Iterated local
+// search wraps the sweeps: rounds keep the best row projection seen,
+// then restart from it plus noise; stagnation inside a round triggers
+// kicks on the disagreeing cells only. Chains differ only by a seed
+// salt and run until the set's shared sweep budget is spent. All
+// budgets are counted in sweeps and all randomness comes from seeded
+// mulberry32 streams — never the clock — so runs are byte-identical.
+
+// Exact best-line projection: out[] becomes the valid binary line
+// (1 = filled, 0 = empty) minimizing the weighted Hamming distance to
+// the real-valued line read from x at (off, stride) — equivalently
+// minimizing sum_i (1 - 2*x_i) * out_i. Forward DP over block
+// placements with prefix costs, then a backtrack preferring empty on
+// ties. G and P are caller-owned scratch.
+function projectLine(x, off, stride, n, blocks, out, G, P) {
+  const K = blocks.length;
+  if (K === 0) {
+    for (let i = 0; i < n; i++) out[i] = 0;
+    return;
+  }
+  P[0] = 0;
+  for (let i = 0; i < n; i++) P[i + 1] = P[i] + (1 - 2 * x[off + i * stride]);
+  const st = n + 1;
+  for (let i = 0; i <= n; i++) G[i] = 0;
+  for (let j = 1; j <= K; j++) {
+    const L = blocks[j - 1];
+    const rj = j * st;
+    const rp = (j - 1) * st;
+    for (let i = 0; i <= n; i++) {
+      let best = i > 0 ? G[rj + i - 1] : Infinity;
+      const s = i - L;
+      if (s >= 0) {
+        const base = s === 0 ? (j === 1 ? 0 : Infinity) : G[rp + s - 1];
+        if (base < Infinity) {
+          const cand = base + (P[i] - P[s]);
+          if (cand < best) best = cand;
+        }
+      }
+      G[rj + i] = best;
+    }
+  }
+  let j = K;
+  let i = n;
+  while (j > 0) {
+    if (i > 0 && G[j * st + i] === G[j * st + i - 1]) {
+      out[i - 1] = 0;
+      i--;
+      continue;
+    }
+    const L = blocks[j - 1];
+    const s = i - L;
+    for (let t = s; t < i; t++) out[t] = 1;
+    if (s > 0) out[s - 1] = 0;
+    i = s - 1;
+    j--;
+  }
+  while (i > 0) {
+    out[i - 1] = 0;
+    i--;
+  }
+}
+
+// Shared sweep budget for the whole set, spent by dncSolve in passes
+// over the sea instances (every instance's first chain runs before
+// any second chain — see main). Sized from offline measurement of
+// the practice sea puzzles: the three solvable ones land at 5,873 /
+// 9,755 sweeps on chain 0 and 5,381 sweeps on chain 1 after a failed
+// chain 0, a 43,409-sweep path in pass order; the fourth resisted
+// five full chains, so per-instance spend is capped at two chains
+// and the set budget at 44,000 sweeps — the worst case (nothing
+// solves, every budget fully spent) stays a fixed, bounded amount
+// of work on any drawn set.
+const DNC_SET_SWEEPS = 44000;
+const DNC_ROUND_SWEEPS = 700;
+const DNC_CHAIN_ROUNDS = 16;
+const DNC_CHAIN_SALTS = [0, 0x9e3779b9];
+let dncSweepsLeft = DNC_SET_SWEEPS;
+
+// Runs chains [chainFrom, chainTo) of one sea instance. Returns a
+// verified grid in the solver's FILLED/EMPTY encoding, or null when
+// the chains finish or the set budget runs out first.
+function dncSolve(W, H, rowClues, colClues, chainFrom, chainTo) {
+  if (dncSweepsLeft <= 0) return null;
+  const N = W * H;
+  let maxK = 0;
+  for (const c of rowClues) maxK = Math.max(maxK, c.length);
+  for (const c of colClues) maxK = Math.max(maxK, c.length);
+  const maxL = Math.max(W, H);
+  const G = new Float64Array((maxK + 1) * (maxL + 1));
+  const P = new Float64Array(maxL + 1);
+  const line = new Int8Array(maxL);
+  const x = new Float64Array(N);
+  const a = new Int8Array(N);
+  const b = new Int8Array(N);
+  const bestA = new Int8Array(N);
+  const rowDen = rowClues.map((c) => c.reduce((s, v) => s + v, 0) / W);
+  const colDen = colClues.map((c) => c.reduce((s, v) => s + v, 0) / H);
+  let clueSum = 0;
+  for (const c of rowClues) for (const v of c) clueSum += v;
+  const baseSeed = ((W * 73856093) ^ (H * 19349663) ^ (clueSum * 83492791) ^ 0x5eed) >>> 0;
+  const rowOrder = [...Array(H).keys()];
+  const colOrder = [...Array(W).keys()];
+  for (let ci = chainFrom; ci < chainTo && ci < DNC_CHAIN_SALTS.length; ci++) {
+    const salt = DNC_CHAIN_SALTS[ci];
+    const rand = mulberry32((baseSeed ^ salt) >>> 0);
+    for (let i = 0; i < N; i++) {
+      const xx = i % W;
+      const yy = (i / W) | 0;
+      x[i] = 0.5 * (rowDen[yy] + colDen[xx]) + (rand() - 0.5) * 0.6;
+    }
+    for (let round = 0; round < DNC_CHAIN_ROUNDS; round++) {
+      let chaos = 0.31;
+      let best = Infinity;
+      let stall = 0;
+      for (let t = 0; t < DNC_ROUND_SWEEPS; t++) {
+        if (dncSweepsLeft <= 0) return null;
+        dncSweepsLeft--;
+        chaos = 4 * chaos * (1 - chaos);
+        const step = 1.4 * (0.7 + 0.6 * chaos);
+        for (let i = H - 1; i > 0; i--) {
+          const j = (rand() * (i + 1)) | 0;
+          const tmp = rowOrder[i];
+          rowOrder[i] = rowOrder[j];
+          rowOrder[j] = tmp;
+        }
+        for (let i = W - 1; i > 0; i--) {
+          const j = (rand() * (i + 1)) | 0;
+          const tmp = colOrder[i];
+          colOrder[i] = colOrder[j];
+          colOrder[j] = tmp;
+        }
+        for (let oi = 0; oi < H; oi++) {
+          const y = rowOrder[oi];
+          projectLine(x, y * W, 1, W, rowClues[y], line, G, P);
+          const off = y * W;
+          for (let i = 0; i < W; i++) {
+            a[off + i] = line[i];
+            x[off + i] += step * (line[i] - x[off + i]);
+          }
+        }
+        for (let oi = 0; oi < W; oi++) {
+          const xx = colOrder[oi];
+          projectLine(x, xx, W, H, colClues[xx], line, G, P);
+          for (let i = 0; i < H; i++) {
+            const idx = i * W + xx;
+            b[idx] = line[i];
+            x[idx] += step * (line[i] - x[idx]);
+          }
+        }
+        let dis = 0;
+        for (let i = 0; i < N; i++) if (a[i] !== b[i]) dis++;
+        if (dis === 0) {
+          const grid = new Int8Array(N);
+          for (let i = 0; i < N; i++) grid[i] = a[i] === 1 ? FILLED : EMPTY;
+          if (cluesMatch(grid, W, H, rowClues, colClues)) return grid;
+        }
+        if (dis < best) {
+          best = dis;
+          stall = 0;
+          bestA.set(a);
+        } else {
+          stall++;
+        }
+        if (stall >= 120) {
+          stall = 0;
+          for (let i = 0; i < N; i++) {
+            if (a[i] !== b[i]) x[i] += (rand() - 0.5) * 1.2;
+          }
+        }
+      }
+      for (let i = 0; i < N; i++) x[i] = bestA[i] + (rand() - 0.5) * 1.6;
+    }
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------- driver
 
 function nodeCapFor(width, height) {
@@ -766,37 +961,71 @@ function main() {
   // set composition (4x50k + 2x120k + 4x35k), so with smallest-first
   // processing the shared clamp is a safety net that never binds.
   let linesLeft = 580000;
+  const writeOutput = (id, puzzle, grid) => {
+    const rows = [];
+    for (let y = 0; y < puzzle.height; y++) {
+      let row = '';
+      for (let x = 0; x < puzzle.width; x++) {
+        row += grid[y * puzzle.width + x] === FILLED ? '#' : '.';
+      }
+      rows.push(row);
+    }
+    mkdirSync(join(outputDir, id), { recursive: true });
+    writeFileSync(join(outputDir, id, 'solution.txt'), rows.join('\n') + '\n');
+  };
+  const writeBlank = (id, puzzle) => {
+    // one bad instance must never take the other nine outputs with it;
+    // the set is well-formed by contract, so this is only a seatbelt.
+    // If the header parsed, still answer this instance with a blank
+    // grid of the right shape so the "answered" gate holds.
+    if (puzzle && puzzle.width >= 1 && puzzle.width <= 1000 && puzzle.height >= 1 && puzzle.height <= 1000) {
+      try {
+        mkdirSync(join(outputDir, id), { recursive: true });
+        const blank = ('.'.repeat(puzzle.width) + '\n').repeat(puzzle.height);
+        writeFileSync(join(outputDir, id, 'solution.txt'), blank);
+      } catch {
+        // nothing more can be done for this instance
+      }
+    }
+  };
+  // Sea instances the classic pipeline leaves unsolved are deferred:
+  // divide-and-concur then runs over them in passes — every instance's
+  // first chain before any instance's second — so one stubborn
+  // instance cannot starve the others of the shared sweep budget.
+  // Their outputs are written after the passes, from whatever grid
+  // the solver then holds (a DnC solution, or the snapshot).
+  const sea = [];
   for (const { id, puzzle } of entries) {
     try {
       if (!puzzle) throw new Error('unreadable puzzle');
       const lineCap = Math.min(lineCapFor(puzzle.width, puzzle.height), Math.max(15000, linesLeft));
       const solver = new Solver(puzzle, nodeCapFor(puzzle.width, puzzle.height), lineCap);
-      solver.solve();
+      const solved = solver.solve();
       linesLeft -= solver.lines;
-      const rows = [];
-      for (let y = 0; y < puzzle.height; y++) {
-        let row = '';
-        for (let x = 0; x < puzzle.width; x++) {
-          row += solver.grid[y * puzzle.width + x] === FILLED ? '#' : '.';
-        }
-        rows.push(row);
+      if (!solved && Math.max(puzzle.width, puzzle.height) > 50) {
+        sea.push({ id, puzzle, solver, done: false });
+      } else {
+        writeOutput(id, puzzle, solver.grid);
       }
-      mkdirSync(join(outputDir, id), { recursive: true });
-      writeFileSync(join(outputDir, id, 'solution.txt'), rows.join('\n') + '\n');
     } catch {
-      // one bad instance must never take the other nine outputs with it;
-      // the set is well-formed by contract, so this is only a seatbelt.
-      // If the header parsed, still answer this instance with a blank
-      // grid of the right shape so the "answered" gate holds.
-      if (puzzle && puzzle.width >= 1 && puzzle.width <= 1000 && puzzle.height >= 1 && puzzle.height <= 1000) {
-        try {
-          mkdirSync(join(outputDir, id), { recursive: true });
-          const blank = ('.'.repeat(puzzle.width) + '\n').repeat(puzzle.height);
-          writeFileSync(join(outputDir, id, 'solution.txt'), blank);
-        } catch {
-          // nothing more can be done for this instance
-        }
+      writeBlank(id, puzzle);
+    }
+  }
+  for (let pass = 0; pass < DNC_CHAIN_SALTS.length; pass++) {
+    for (const item of sea) {
+      if (item.done) continue;
+      const g = dncSolve(item.puzzle.width, item.puzzle.height, item.puzzle.rows, item.puzzle.cols, pass, pass + 1);
+      if (g) {
+        item.solver.grid.set(g);
+        item.done = true;
       }
+    }
+  }
+  for (const item of sea) {
+    try {
+      writeOutput(item.id, item.puzzle, item.solver.grid);
+    } catch {
+      writeBlank(item.id, item.puzzle);
     }
   }
 }
