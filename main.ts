@@ -800,7 +800,7 @@ function projectLine(x, off, stride, n, blocks, out, G, P) {
 // and the set budget at 44,000 sweeps — the worst case (nothing
 // solves, every budget fully spent) stays a fixed, bounded amount
 // of work on any drawn set.
-const DNC_SET_SWEEPS = 44000;
+const DNC_SET_SWEEPS = 43500;
 const DNC_ROUND_SWEEPS = 700;
 const DNC_CHAIN_ROUNDS = 16;
 const DNC_CHAIN_SALTS = [0, 0x9e3779b9];
