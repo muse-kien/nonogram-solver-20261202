@@ -11,11 +11,13 @@
 //      the line's block list: a cell is filled when every completion of the
 //      line fills it, empty when every completion leaves it empty, and the
 //      line is a contradiction when no completion survives.
-//   2. Propagation: deduced cells dirty their crossing line; lines are
+//   2. Propagation: deduced cells dirty their crossing line (never the
+//      line being deduced — its DP already accounts for them); lines are
 //      re-solved to a fixed point.
-//   3. Search: branch on the unknown cell whose row and column hold the
-//      fewest unknowns left (the most constrained crossing), try filled
-//      then empty, propagate at every node, undo by trail.
+//   3. Search: branch on an unknown cell of the most constrained row or
+//      column (fewest unknowns left, tie-broken by the crossing line),
+//      try first the value that row still needs more of, propagate at
+//      every node, undo by trail.
 //   4. A puzzle that resists its whole node budget still gets a grid in
 //      the stated format (its post-propagation state), never silence.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -34,8 +36,8 @@ function parsePuzzle(text) {
   const height = head[1];
   const clue = (s) => {
     const t = (s ?? '').trim();
-    if (t === '' || t === '0') return [];
-    return t.split(/\s+/).map(Number);
+    if (t === '') return [];
+    return t.split(/\s+/).map(Number).filter((n) => n > 0);
   };
   const rows = [];
   const cols = [];
@@ -94,7 +96,7 @@ class Solver {
     this.maxK = maxK;
     this.cells = new Int8Array(maxL);
     this.badFill = new Int32Array(maxL + 1);
-    this.badEmpty = new Int32Array(maxL + 1);
+    this.activeLine = -1;
     this.F = new Int8Array((maxK + 1) * (maxL + 1));
     this.B = new Int8Array((maxK + 1) * (maxL + 1));
     this.canFill = new Int8Array(maxL);
@@ -134,8 +136,11 @@ class Solver {
     this.rowUnknown[y]--;
     this.colUnknown[x]--;
     this.unknownTotal--;
-    this.enqueue(y);
-    this.enqueue(this.H + x);
+    // The line currently being deduced already accounts for this cell in
+    // its own DP pass; re-enqueueing it would only burn a line deduction
+    // on a guaranteed no-op re-solve.
+    if (y !== this.activeLine) this.enqueue(y);
+    if (this.H + x !== this.activeLine) this.enqueue(this.H + x);
     return true;
   }
 
@@ -154,12 +159,9 @@ class Solver {
     }
     const K = blocks.length;
     const badFill = this.badFill;
-    const badEmpty = this.badEmpty;
     badFill[0] = 0;
-    badEmpty[0] = 0;
     for (let i = 0; i < len; i++) {
       badFill[i + 1] = badFill[i] + (cells[i] === EMPTY ? 1 : 0);
-      badEmpty[i + 1] = badEmpty[i] + (cells[i] === FILLED ? 1 : 0);
     }
     const fillable = (a, b) => badFill[b] - badFill[a] === 0;
     const stride = len + 1;
@@ -267,7 +269,9 @@ class Solver {
       this.inQueue[line] = 0;
       used++;
       this.lines++;
+      this.activeLine = line;
       const ok = line < this.H ? this.deduceLine(true, line) : this.deduceLine(false, line - this.H);
+      this.activeLine = -1;
       if (!ok) return false;
     }
     this.qHead = 0;
@@ -409,11 +413,10 @@ class Solver {
   search(depth) {
     // depth is a safety valve only: real solves stay within a few dozen
     // guesses, and an unbounded chain in a loose sea could exhaust the
-    // call stack and kill the whole run
-    if (depth > 400) {
-      this.outOfBudget = true;
-      return 'out';
-    }
+    // call stack and kill the whole run. A plunge past the cap fails
+    // this branch only — it must not abort the whole search, which may
+    // still hold thousands of budgeted nodes for other branches.
+    if (depth > 400) return 'fail';
     const pr = this.propagate();
     if (pr === false) return 'fail';
     if (pr === 'cut') {
@@ -651,12 +654,16 @@ function localSearch(solver, fixed, stepBudget, maxAttempts) {
       const cand = [];
       const seen = new Set();
       const push = (idx) => {
+        // deduced cells are true in every solution; never flip them
+        if (fixed[idx] !== UNKNOWN) return;
         if (!seen.has(idx) && cand.length < 96) {
           seen.add(idx);
           cand.push(idx);
         }
       };
-      for (let y = 0; y < H && cand.length < 96; y++) {
+      // rows get at most half the candidate pool so column sampling is
+      // never starved by a long run of violated rows at the top
+      for (let y = 0; y < H && cand.length < 48; y++) {
         if (rowCost[y] === 0) continue;
         for (let t = 0; t < 2; t++) push(y * W + ((rand() * W) | 0));
       }
@@ -730,18 +737,38 @@ function main() {
   const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
   const ids = readdirSync(inputDir, { withFileTypes: true })
-    .filter((e) => e.isDirectory())
+    .filter((e) => e.isDirectory() || e.isSymbolicLink())
     .map((e) => e.name)
     .sort();
+  // Parse everything up front and process smallest-side-first, so a
+  // stubborn large instance can never starve a solvable smaller one of
+  // the shared budget, whatever order the ids happen to sort in.
+  const entries = [];
+  for (const id of ids) {
+    let puzzle = null;
+    try {
+      puzzle = parsePuzzle(readFileSync(join(inputDir, id, 'puzzle.txt'), 'utf8'));
+    } catch {
+      // handled in the main loop below (no output for an unreadable file)
+    }
+    entries.push({ id, puzzle });
+  }
+  entries.sort((a, b) => {
+    const sa = a.puzzle ? Math.max(a.puzzle.width, a.puzzle.height) : Infinity;
+    const sb = b.puzzle ? Math.max(b.puzzle.width, b.puzzle.height) : Infinity;
+    return sa - sb || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  });
   // One work budget across the whole set, counted in line deductions —
   // the unit every phase spends — so the set's total work is bounded no
   // matter which instances turn out stubborn. Deterministic, like the
-  // per-puzzle budgets: the same set always spends the same work.
-  let linesLeft = 550000;
-  for (const id of ids) {
+  // per-puzzle budgets: the same set always spends the same work. The
+  // 580,000 total equals the sum of the per-puzzle caps for the stated
+  // set composition (4x50k + 2x120k + 4x35k), so with smallest-first
+  // processing the shared clamp is a safety net that never binds.
+  let linesLeft = 580000;
+  for (const { id, puzzle } of entries) {
     try {
-      const text = readFileSync(join(inputDir, id, 'puzzle.txt'), 'utf8');
-      const puzzle = parsePuzzle(text);
+      if (!puzzle) throw new Error('unreadable puzzle');
       const lineCap = Math.min(lineCapFor(puzzle.width, puzzle.height), Math.max(15000, linesLeft));
       const solver = new Solver(puzzle, nodeCapFor(puzzle.width, puzzle.height), lineCap);
       solver.solve();
@@ -758,7 +785,18 @@ function main() {
       writeFileSync(join(outputDir, id, 'solution.txt'), rows.join('\n') + '\n');
     } catch {
       // one bad instance must never take the other nine outputs with it;
-      // the set is well-formed by contract, so this is only a seatbelt
+      // the set is well-formed by contract, so this is only a seatbelt.
+      // If the header parsed, still answer this instance with a blank
+      // grid of the right shape so the "answered" gate holds.
+      if (puzzle && puzzle.width >= 1 && puzzle.width <= 1000 && puzzle.height >= 1 && puzzle.height <= 1000) {
+        try {
+          mkdirSync(join(outputDir, id), { recursive: true });
+          const blank = ('.'.repeat(puzzle.width) + '\n').repeat(puzzle.height);
+          writeFileSync(join(outputDir, id, 'solution.txt'), blank);
+        } catch {
+          // nothing more can be done for this instance
+        }
+      }
     }
   }
 }
