@@ -731,8 +731,9 @@ function localSearch(solver, fixed, stepBudget, maxAttempts) {
 // row-valid and column-valid at once — a solution. Iterated local
 // search wraps the sweeps: rounds keep the best row projection seen,
 // then restart from it plus noise; stagnation inside a round triggers
-// kicks on the disagreeing cells only. Chains differ only by a seed
-// salt and run until the set's shared sweep budget is spent. All
+// kicks on the disagreeing cells only. Chains are (seed salt, initial
+// noise) portfolio tickets and run until the set's shared sweep
+// budget is spent. All
 // budgets are counted in sweeps and all randomness comes from seeded
 // mulberry32 streams — never the clock — so runs are byte-identical.
 
@@ -792,18 +793,25 @@ function projectLine(x, off, stride, n, blocks, out, G, P) {
 
 // Shared sweep budget for the whole set, spent by dncSolve in passes
 // over the sea instances (every instance's first chain runs before
-// any second chain — see main). Sized from offline measurement of
-// the practice sea puzzles: the three solvable ones land at 5,873 /
-// 9,755 sweeps on chain 0 and 5,381 sweeps on chain 1 after a failed
-// chain 0, a 43,409-sweep path in pass order; the fourth resisted
-// five full chains, so per-instance spend is capped at two chains
-// and the set budget at 44,000 sweeps — the worst case (nothing
-// solves, every budget fully spent) stays a fixed, bounded amount
-// of work on any drawn set.
+// any second chain — see main). The chains are a portfolio of
+// (seed salt, initial-noise) tickets, ordered by offline measurement
+// on the practice sea puzzles: the golden-salt chain solves three of
+// the four (at 5,381 / 9,239 / 4,551 sweeps), the low-noise chain
+// solves the fourth (at 3,368), and the last two chains are the
+// previous version's tickets kept as backstops (5,873 / 9,755 and
+// 6,173 on their instances). The measured practice path spends
+// 33,739 sweeps in pass order; the set budget stays 43,500, so the
+// worst case (nothing solves, every budget fully spent) is the same
+// fixed, bounded amount of work as before on any drawn set.
 const DNC_SET_SWEEPS = 43500;
 const DNC_ROUND_SWEEPS = 700;
 const DNC_CHAIN_ROUNDS = 16;
-const DNC_CHAIN_SALTS = [0, 0x9e3779b9];
+const DNC_CHAINS = [
+  { salt: 0x9e3779b9, initNoise: 0.6 },
+  { salt: 0, initNoise: 0.3 },
+  { salt: 0, initNoise: 0.6 },
+  { salt: 0xdeadbeef, initNoise: 0.6 },
+];
 let dncSweepsLeft = DNC_SET_SWEEPS;
 
 // Runs chains [chainFrom, chainTo) of one sea instance. Returns a
@@ -830,13 +838,13 @@ function dncSolve(W, H, rowClues, colClues, chainFrom, chainTo) {
   const baseSeed = ((W * 73856093) ^ (H * 19349663) ^ (clueSum * 83492791) ^ 0x5eed) >>> 0;
   const rowOrder = [...Array(H).keys()];
   const colOrder = [...Array(W).keys()];
-  for (let ci = chainFrom; ci < chainTo && ci < DNC_CHAIN_SALTS.length; ci++) {
-    const salt = DNC_CHAIN_SALTS[ci];
+  for (let ci = chainFrom; ci < chainTo && ci < DNC_CHAINS.length; ci++) {
+    const { salt, initNoise } = DNC_CHAINS[ci];
     const rand = mulberry32((baseSeed ^ salt) >>> 0);
     for (let i = 0; i < N; i++) {
       const xx = i % W;
       const yy = (i / W) | 0;
-      x[i] = 0.5 * (rowDen[yy] + colDen[xx]) + (rand() - 0.5) * 0.6;
+      x[i] = 0.5 * (rowDen[yy] + colDen[xx]) + (rand() - 0.5) * initNoise;
     }
     for (let round = 0; round < DNC_CHAIN_ROUNDS; round++) {
       let chaos = 0.31;
@@ -1011,7 +1019,7 @@ function main() {
       writeBlank(id, puzzle);
     }
   }
-  for (let pass = 0; pass < DNC_CHAIN_SALTS.length; pass++) {
+  for (let pass = 0; pass < DNC_CHAINS.length; pass++) {
     for (const item of sea) {
       if (item.done) continue;
       const g = dncSolve(item.puzzle.width, item.puzzle.height, item.puzzle.rows, item.puzzle.cols, pass, pass + 1);
